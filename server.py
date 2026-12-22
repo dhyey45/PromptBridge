@@ -257,14 +257,41 @@ class Handler(BaseHTTPRequestHandler):
         super().end_headers()
 
     def local_request_allowed(self) -> bool:
-        host = self.headers.get("Host", "").lower()
-        port = int(os.environ.get("BRIEFREADY_PORT", "8765"))
-        allowed = {"localhost", "127.0.0.1", f"localhost:{port}", f"127.0.0.1:{port}"}
+        """Allow local development hosts and the configured Render public host."""
+        host_header = self.headers.get("Host", "").strip().lower()
+        if not host_header:
+            return False
+
+        port = int(os.environ.get("PORT", os.environ.get("BRIEFREADY_PORT", "8765")))
+        local_hosts = {
+            "localhost", "127.0.0.1", "localhost:8765", "127.0.0.1:8765",
+            f"localhost:{port}", f"127.0.0.1:{port}",
+        }
+
+        allowed_hosts = set(local_hosts)
+        render_hostname = os.environ.get("RENDER_EXTERNAL_HOSTNAME", "").strip().lower()
+        if render_hostname:
+            allowed_hosts.add(render_hostname)
+
+        # Optional comma-separated list for custom domains, e.g. example.com,www.example.com
+        extra_hosts = os.environ.get("ALLOWED_HOSTS", "")
+        for item in extra_hosts.split(","):
+            item = item.strip().lower()
+            if item:
+                allowed_hosts.add(item)
+
+        if host_header not in allowed_hosts:
+            return False
+
         origin = self.headers.get("Origin")
-        if host not in allowed: return False
         if origin:
             parsed = urlparse(origin)
-            if parsed.scheme != "http" or parsed.netloc.lower() != host: return False
+            origin_host = (parsed.netloc or "").lower()
+            is_local = host_header in local_hosts
+            expected_scheme = "http" if is_local else "https"
+            if parsed.scheme != expected_scheme or origin_host != host_header:
+                return False
+
         return True
 
     def send_json(self, status: int, body: dict):
@@ -350,7 +377,6 @@ class Handler(BaseHTTPRequestHandler):
             text = text[:MAX_SOURCE_CHARS]
             return self.send_json(200, {"text": text, "filename": filename, "characters": len(text), "truncated": clipped})
         except OverflowError as exc: return self.send_json(413, {"error": str(exc)})
-        except OverflowError as exc: return self.send_json(413, {"error": str(exc)})
         except ValueError as exc: return self.send_json(400, {"error": str(exc)})
         except Exception: return self.send_json(400, {"error": "Could not safely read this file. Check that it is a valid supported document."})
 
@@ -386,12 +412,17 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def main():
-    port = int(os.environ.get("BRIEFREADY_PORT", "8765"))
-    server = Server(("127.0.0.1", port), Handler)
-    print(f"BriefReady is ready at http://127.0.0.1:{port}")
-    print("Local-first analysis · uploaded documents processed in memory · Ctrl+C to stop")
-    try: server.serve_forever(poll_interval=0.5)
-    except KeyboardInterrupt: print("\nShutting down BriefReady…")
-    finally: server.shutdown(); server.server_close()
+    # Render provides PORT automatically. Keep BRIEFREADY_PORT as a local fallback.
+    port = int(os.environ.get("PORT", os.environ.get("BRIEFREADY_PORT", "8765")))
+    host = "0.0.0.0"  # Required so Render's reverse proxy can reach this service.
+    server = Server((host, port), Handler)
+    print(f"PromptBridge server listening on {host}:{port}")
+    print("Document uploads are processed in memory; press Ctrl+C to stop locally.")
+    try:
+        server.serve_forever(poll_interval=0.5)
+    except KeyboardInterrupt:
+        print("\nShutting down PromptBridge...")
+    finally:
+        server.server_close()
 
 if __name__ == "__main__": main()
